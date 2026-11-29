@@ -23,6 +23,7 @@ class MainApplication : Application(), ReactApplication {
               add(LocationPackage())
               add(HuntLogPackage())
               add(GattProbePackage())
+              add(FoxRssiPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"

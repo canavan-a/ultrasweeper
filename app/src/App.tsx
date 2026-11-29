@@ -4,6 +4,7 @@ import {BackHandler, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, T
 import {Icon} from './components/Icon';
 import {ensureChannels} from './notifications';
 import {Route} from './routes';
+import {FoxScreen} from './screens/FoxScreen';
 import {LogsScreen} from './screens/LogsScreen';
 import {MapScreen} from './screens/MapScreen';
 import {ScanScreen} from './screens/ScanScreen';
@@ -17,6 +18,7 @@ const TITLES: Record<Route['name'], string> = {
   settings: 'Settings',
   logs: 'Hunt logs',
   map: 'Hunt map',
+  fox: 'Fox hunt',
 };
 
 // Same shell as super-badger's app: one top bar, no tab bar. The scan screen
@@ -83,6 +85,13 @@ function AppInner(): React.JSX.Element {
             </View>
             <Pressable
               style={styles.headerIconButton}
+              onPress={() => navigate({name: 'fox'})}
+              accessibilityLabel="Fox hunt"
+              hitSlop={4}>
+              <Icon name="crosshair" size={20} color={theme.text} />
+            </Pressable>
+            <Pressable
+              style={styles.headerIconButton}
               onPress={() => navigate({name: 'map'})}
               accessibilityLabel="Hunt map"
               hitSlop={4}>
@@ -111,6 +120,7 @@ function AppInner(): React.JSX.Element {
         {route.name === 'settings' && <SettingsScreen />}
         {route.name === 'logs' && <LogsScreen />}
         {route.name === 'map' && <MapScreen />}
+        {route.name === 'fox' && <FoxScreen />}
       </View>
     </SafeAreaView>
   );
