@@ -33,13 +33,24 @@ interface FoxStatusEvent {
   code: number;
 }
 
+export interface FoxSeenDevice {
+  name: string;
+  address: string;
+  rssi: number;
+  t: number;
+}
+
 export interface FoxSnapshot extends FoxLive {
   available: boolean;
   running: boolean;
+  /** discovery scan (phone radio, unfiltered) is running */
+  discovering: boolean;
   target: string;
   error: string | null;
   /** strongest address the name matched, for display only (they rotate) */
   address: string | null;
+  /** devices this phone's radio can currently hear, for the picker */
+  seen: FoxSeenDevice[];
   points: {lat: number; lon: number; t: number; rssi: number}[];
 }
 
@@ -69,11 +80,16 @@ const EMIT_MS = 200; // samples can arrive per-advertisement; repaint at 5 Hz
 let tracker = new FoxTracker();
 let trace = new FoxTrace();
 let running = false;
+let discovering = false;
 let target = '';
 let error: string | null = null;
 let address: string | null = null;
 let sub: {remove(): void} | null = null;
 let subStatus: {remove(): void} | null = null;
+let subSeen: {remove(): void} | null = null;
+// devices the phone's own radio hears, keyed by name when there is one
+// (Flock-style beacons rotate addresses; the name is the identity), else MAC.
+const seen = new Map<string, FoxSeenDevice>();
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -82,9 +98,11 @@ function makeSnapshot(): FoxSnapshot {
   return {
     available: foxAvailable(),
     running,
+    discovering,
     target,
     error,
     address,
+    seen: [...seen.values()].sort((a, b) => b.t - a.t).slice(0, 60),
     ...tracker.live(),
     points: trace.points.slice(),
   };
@@ -119,9 +137,59 @@ function onSample(e: FoxSampleEvent): void {
 function onStatus(e: FoxStatusEvent): void {
   if (e.event === 'scan-failed') {
     running = false;
+    discovering = false;
     error = foxErrorText('scan-failed') + ` (code ${e.code})`;
     rebuild();
   }
+}
+
+function onSeen(e: FoxSeenDevice): void {
+  if (!discovering) return;
+  const key = e.name || e.address;
+  if (!key) return;
+  const prev = seen.get(key);
+  if (prev && prev.t >= e.t) return;
+  seen.set(key, {name: e.name || prev?.name || '', address: e.address, rssi: e.rssi, t: e.t});
+  if (seen.size > 200) {
+    // drop the stalest half; a picker only needs what's around now
+    const stale = [...seen.entries()].sort((a, b) => a[1].t - b[1].t).slice(0, 100);
+    for (const [k] of stale) seen.delete(k);
+  }
+  scheduleRebuild();
+}
+
+/**
+ * Discovery: an unfiltered scan on the phone's radio, feeding the device
+ * picker. Shares the native single-scan with the hunt, so exactly one of
+ * discovery/hunt is ever active.
+ */
+export async function startFoxDiscovery(): Promise<string | null> {
+  if (!Native) return 'no-native-module';
+  if (running) return null; // hunting already covers the radio
+  if (!(await ensureBlePermissions())) return 'no-permission';
+  stopDiscovery();
+  try {
+    await Native.start('');
+  } catch (e) {
+    const code = typeof e === 'object' && e !== null && 'code' in e ? String((e as {code?: unknown}).code ?? '') : '';
+    error = foxErrorText(code || 'start failed');
+    rebuild();
+    return code || 'start-failed';
+  }
+  discovering = true;
+  error = null;
+  const emitter = new NativeEventEmitter(NativeModules.FoxRssi);
+  subSeen = emitter.addListener('FoxSeen', onSeen);
+  rebuild();
+  return null;
+}
+
+export function stopDiscovery(): void {
+  if (subSeen) subSeen.remove();
+  subSeen = null;
+  if (Native && discovering) Native.stop().catch(() => {});
+  discovering = false;
+  rebuild();
 }
 
 /**
@@ -135,6 +203,7 @@ export async function startFox(targetText: string): Promise<string | null> {
   if (!t) return 'no-target';
   if (!(await ensureBlePermissions())) return 'no-permission';
   stopFox();
+  stopDiscovery();
   tracker = new FoxTracker();
   trace = new FoxTrace();
   error = null;
@@ -195,11 +264,13 @@ export interface Fox extends FoxSnapshot {
   start: typeof startFox;
   stop: typeof stopFox;
   clear: typeof clearFox;
+  discover: typeof startFoxDiscovery;
+  stopDiscovery: typeof stopDiscovery;
 }
 
 export function useFox(): Fox {
   const snap = useSyncExternalStore(subscribeFox, getFoxSnapshot);
-  return {...snap, start: startFox, stop: stopFox, clear: clearFox};
+  return {...snap, start: startFox, stop: stopFox, clear: clearFox, discover: startFoxDiscovery, stopDiscovery};
 }
 
 export type {Trend};
