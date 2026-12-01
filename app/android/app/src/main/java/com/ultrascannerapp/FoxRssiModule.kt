@@ -140,6 +140,27 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         promise.resolve(null)
     }
 
+    /**
+     * Paired devices as [{address, name}]: readable with no scan and no
+     * scheduling worries, so the picker can seed itself even on stacks that
+     * refuse classic discovery while the BLE scan is running.
+     */
+    @ReactMethod
+    fun getBonded(promise: Promise) {
+        val arr = Arguments.createArray()
+        val adapter = adapterRef
+            ?: (reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        runCatching {
+            for (d in adapter?.bondedDevices ?: emptySet()) {
+                val m = Arguments.createMap()
+                m.putString("address", d.address)
+                m.putString("name", runCatching { d.name ?: "" }.getOrDefault(""))
+                arr.pushMap(m)
+            }
+        }
+        promise.resolve(arr)
+    }
+
     /** Address exactly, or the needle inside the advertised name / payload. */
     private fun matches(result: ScanResult, needle: String, targetUpper: String): Boolean {
         try {

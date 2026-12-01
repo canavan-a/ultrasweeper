@@ -17,6 +17,8 @@ import {FoxLive, FoxTrace, FoxTracker, Trend} from './foxtrack';
 interface FoxNative {
   start(target: string): Promise<null>;
   stop(): Promise<null>;
+  /** paired devices, readable without any scan: {address, name} */
+  getBonded(): Promise<{address: string; name: string}[]>;
 }
 
 const Native = NativeModules.FoxRssi as FoxNative | undefined;
@@ -168,18 +170,34 @@ export async function startFoxDiscovery(): Promise<string | null> {
   if (running) return null; // hunting already covers the radio
   if (!(await ensureBlePermissions())) return 'no-permission';
   stopDiscovery();
+  // Subscribe and mark discovery BEFORE starting: the native side reports
+  // paired devices synchronously inside start(), and a late subscriber
+  // (or discovering=false) drops every one of them.
+  discovering = true;
+  const emitter = new NativeEventEmitter(NativeModules.FoxRssi);
+  subSeen = emitter.addListener('FoxSeen', onSeen);
   try {
     await Native.start('');
   } catch (e) {
     const code = typeof e === 'object' && e !== null && 'code' in e ? String((e as {code?: unknown}).code ?? '') : '';
+    stopDiscovery();
     error = foxErrorText(code || 'start failed');
     rebuild();
     return code || 'start-failed';
   }
-  discovering = true;
   error = null;
-  const emitter = new NativeEventEmitter(NativeModules.FoxRssi);
-  subSeen = emitter.addListener('FoxSeen', onSeen);
+  // Ask for paired devices directly instead of trusting event timing: some
+  // stacks won't run classic discovery beside the BLE scan, but paired
+  // names/MACs need no radio at all.
+  try {
+    const bonded = await Native.getBonded();
+    const now = Date.now();
+    for (const d of bonded) {
+      if (d && d.address) onSeen({name: d.name || '', address: d.address, rssi: -100, t: now});
+    }
+  } catch {
+    // no bonded info; the scan halves still feed the picker
+  }
   rebuild();
   return null;
 }
