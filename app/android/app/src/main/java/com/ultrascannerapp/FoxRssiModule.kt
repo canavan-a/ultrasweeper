@@ -1,11 +1,16 @@
 package com.ultrascannerapp
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import com.facebook.react.bridge.Arguments
@@ -42,16 +47,31 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
 
     private var scanner: android.bluetooth.le.BluetoothLeScanner? = null
     private var callback: ScanCallback? = null
+    private var adapterRef: BluetoothAdapter? = null
 
     /** discovery mode (empty target): address → when we last reported it */
     private val seenAt = HashMap<String, Long>()
+
+    /**
+     * Classic-radio discovery (discovery mode only): the BLE scanner alone
+     * never sees classic-only devices (many speakers/headsets), so we also
+     * run BluetoothAdapter.startDiscovery() and report ACTION_FOUND results,
+     * and seed paired devices so the picker shows them without waiting.
+     */
+    private var classicRx: BroadcastReceiver? = null
+
+    /** classic discovery should keep itself running while discovery mode is on */
+    @Volatile private var classicActive = false
 
     /**
      * start(target): track one device (name substring or MAC) and emit
      * FoxSample; start("") : discovery mode — every advertisement is
      * reported once per address (re-reported after a few seconds) as a
      * FoxSeen event, so the app can offer a picker of devices this
-     * phone's radio can actually hear.
+     * phone's radio can actually hear. Discovery also drives a classic
+     * Bluetooth discovery (plus an instant seed of paired devices), so the
+     * picker shows any Bluetooth device the phone can detect, not only
+     * BLE advertisers.
      */
     @ReactMethod
     fun start(target: String, promise: Promise) {
@@ -109,6 +129,8 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         }
         scanner = leScanner
         callback = cb
+        adapterRef = adapter
+        if (discovery) startClassicDiscovery(adapter)
         promise.resolve(null)
     }
 
@@ -152,9 +174,14 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
      * without this throttle the bridge would drown the JS side.
      */
     private fun emitSeen(result: ScanResult) {
-        if (!reactCtx.hasActiveReactInstance()) return
         val address = runCatching { result.device?.address ?: "" }.getOrDefault("")
         if (address.isEmpty()) return
+        emitSeenAddress(address, displayName(result), result.rssi)
+    }
+
+    /** Shared emitter for BLE and classic discovery reports (throttled/address). */
+    private fun emitSeenAddress(address: String, name: String, rssi: Int) {
+        if (!reactCtx.hasActiveReactInstance()) return
         val now = System.currentTimeMillis()
         val last = seenAt[address]
         if (last != null && now - last < SEEN_REPORT_MS) return
@@ -163,12 +190,71 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
 
         val m = Arguments.createMap()
         m.putString("address", address)
-        m.putString("name", displayName(result))
-        m.putInt("rssi", result.rssi)
+        m.putString("name", name)
+        m.putInt("rssi", rssi)
         m.putDouble("t", now.toDouble())
         reactCtx
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
             .emit("FoxSeen", m)
+    }
+
+    /**
+     * Classic-radio half of discovery mode. Paired devices are reported at
+     * once (names without any scan needed; -100 dBm marks "known, not
+     * currently heard"); startDiscovery() then streams every discoverable
+     * classic device with its real RSSI. Best-effort: some stacks refuse to
+     * run classic discovery beside an active BLE scan (ERROR_BUSY) or tear
+     * one down when the other starts — the BLE half is the part the fox
+     * hunt itself needs, so a classic failure is ignored silently.
+     */
+    private fun startClassicDiscovery(adapter: BluetoothAdapter) {
+        classicActive = true
+        runCatching {
+            for (d in adapter.bondedDevices) {
+                emitSeenAddress(d.address, runCatching { d.name ?: "" }.getOrDefault(""), BONDED_RSSI)
+            }
+        }
+        if (classicRx == null) {
+            val rx = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    when (intent.action) {
+                        BluetoothDevice.ACTION_FOUND -> {
+                            val d = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE)
+                            emitSeenAddress(
+                                d.address,
+                                runCatching { d.name ?: "" }.getOrDefault(""),
+                                if (rssi == Short.MIN_VALUE) BONDED_RSSI else rssi.toInt(),
+                            )
+                        }
+                        // classic discovery runs ~12s at a time; keep it going
+                        // while discovery mode is on and the BLE scan survived.
+                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED ->
+                            if (classicActive && callback != null) {
+                                runCatching { if (!adapter.isDiscovering) adapter.startDiscovery() }
+                            }
+                    }
+                }
+            }
+            classicRx = rx
+            val filter = IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_FOUND)
+                addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                reactCtx.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                reactCtx.registerReceiver(rx, filter)
+            }
+        }
+        runCatching { if (!adapter.isDiscovering) adapter.startDiscovery() }
+    }
+
+    private fun stopClassicDiscovery() {
+        classicActive = false
+        classicRx?.let { runCatching { reactCtx.unregisterReceiver(it) } }
+        classicRx = null
+        runCatching { adapterRef?.takeIf { it.isDiscovering }?.cancelDiscovery() }
     }
 
     /** Parsed name, else the longest ASCII token in the payload. */
@@ -204,6 +290,7 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
     }
 
     private fun stopScan() {
+        stopClassicDiscovery()
         val cb = callback ?: return
         callback = null
         try {
@@ -230,6 +317,9 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         /** re-report an already-seen address no more often than this */
         const val SEEN_REPORT_MS = 4_000L
         const val SEEN_MAX = 400
+
+        /** rssi for paired-but-not-currently-heard devices (picker draws it cold) */
+        const val BONDED_RSSI = -100
 
         /** ASCII runs long enough to be a name ("FS-4FC6F", "Ring…") */
         val ASCII_TOKEN = Regex("[A-Za-z0-9][A-Za-z0-9_-]{3,}")

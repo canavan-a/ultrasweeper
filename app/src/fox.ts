@@ -242,6 +242,17 @@ export function stopFox(): void {
   rebuild();
 }
 
+/**
+ * Drop the stored error so the picker's auto-discovery can try again —
+ * a stale "Bluetooth is off"/declined-permission error must not disable
+ * the self-starting list forever.
+ */
+export function clearFoxError(): void {
+  if (error == null) return;
+  error = null;
+  rebuild();
+}
+
 /** Keep the radio as-is but drop the recorded path and numbers. */
 export function clearFox(): void {
   tracker.reset();
@@ -264,13 +275,14 @@ export interface Fox extends FoxSnapshot {
   start: typeof startFox;
   stop: typeof stopFox;
   clear: typeof clearFox;
+  clearError: typeof clearFoxError;
   discover: typeof startFoxDiscovery;
   stopDiscovery: typeof stopDiscovery;
 }
 
 export function useFox(): Fox {
   const snap = useSyncExternalStore(subscribeFox, getFoxSnapshot);
-  return {...snap, start: startFox, stop: stopFox, clear: clearFox, discover: startFoxDiscovery, stopDiscovery};
+  return {...snap, start: startFox, stop: stopFox, clear: clearFox, clearError: clearFoxError, discover: startFoxDiscovery, stopDiscovery};
 }
 
 export type {Trend};

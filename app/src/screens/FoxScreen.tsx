@@ -21,7 +21,7 @@ import {
 } from '@maplibre/maplibre-react-native';
 
 import {useScanEngine} from '../engine';
-import {FoxSeenDevice, foxAvailable, getFoxSnapshot, stopDiscovery, useFox} from '../fox';
+import {FoxSeenDevice, clearFoxError, foxAvailable, getFoxSnapshot, stopDiscovery, useFox} from '../fox';
 import {
   SIGNAL_CEIL,
   SIGNAL_FLOOR,
@@ -59,6 +59,13 @@ export function FoxScreen(): React.JSX.Element {
   // The picker is fed by the phone's OWN radio: whenever no hunt is running
   // an unfiltered discovery scan fills fox.seen, and the user taps a device
   // there. (The scanner board's names are a bonus source, but never needed.)
+  // Re-entering the screen gets one fresh attempt at discovery even if a
+  // stale error (Bluetooth was off, permission prompt dismissed) is stored:
+  // without this, the list can never start populating on its own again.
+  useEffect(() => {
+    clearFoxError();
+  }, []);
+
   useEffect(() => {
     if (!fox.running && !fox.discovering && !manual && !fox.error) fox.discover().catch(() => {});
   }, [fox, manual]);
