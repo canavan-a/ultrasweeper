@@ -19,6 +19,28 @@ interface FoxNative {
   stop(): Promise<null>;
   /** paired devices, readable without any scan: {address, name} */
   getBonded(): Promise<{address: string; name: string}[]>;
+  /** live radio state behind the picker (see FoxRssiModule.getStats) */
+  getStats(): Promise<FoxRadioStats>;
+}
+
+/** What the discovery radios are actually doing right now. */
+export interface FoxRadioStats {
+  bleScan: boolean;
+  classic: boolean;
+  bleResults: number;
+  classicResults: number;
+  /** ms since the BLE scan last produced anything; -1 = never yet */
+  bleSilenceMs: number;
+  scanFailCode: number;
+}
+
+export async function getFoxRadioStats(): Promise<FoxRadioStats | null> {
+  if (!Native) return null;
+  try {
+    return await Native.getStats();
+  } catch {
+    return null;
+  }
 }
 
 const Native = NativeModules.FoxRssi as FoxNative | undefined;

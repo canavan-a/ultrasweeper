@@ -13,6 +13,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -63,6 +65,18 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
     /** classic discovery should keep itself running while discovery mode is on */
     @Volatile private var classicActive = false
 
+    // what the discovery radios are actually doing, for the picker's status
+    // line (and for us, when a phone reports a list that makes no sense):
+    // results per half, when BLE last produced anything, last scan error.
+    @Volatile private var bleResults = 0L
+    @Volatile private var classicResults = 0L
+    @Volatile private var lastBleAt = 0L
+    @Volatile private var scanFailCode = 0
+
+    /** kept so the BLE scan can be re-armed if classic discovery kills it */
+    private var scanSettings: ScanSettings? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     /**
      * start(target): track one device (name substring or MAC) and emit
      * FoxSample; start("") : discovery mode — every advertisement is
@@ -96,13 +110,19 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         val targetUpper = target.trim().uppercase()
         val discovery = needle.isEmpty()
         seenAt.clear()
+        bleResults = 0L
+        classicResults = 0L
+        lastBleAt = 0L
+        scanFailCode = 0
         val cb = object : ScanCallback() {
             override fun onScanResult(type: Int, result: ScanResult) {
+                noteBle()
                 if (discovery) emitSeen(result)
                 else if (matches(result, needle, targetUpper)) emitSample(result)
             }
 
             override fun onBatchScanResults(scanningEvents: List<ScanResult>) {
+                if (scanningEvents.isNotEmpty()) noteBle()
                 for (result in scanningEvents) {
                     if (discovery) emitSeen(result)
                     else if (matches(result, needle, targetUpper)) emitSample(result)
@@ -111,27 +131,31 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
 
             override fun onScanFailed(errorCode: Int) {
                 stopScan()
+                scanFailCode = errorCode
                 emitStatus("scan-failed", errorCode)
             }
         }
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .build()
         try {
-            leScanner.startScan(
-                null,
-                ScanSettings.Builder()
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                    .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                    .build(),
-                cb,
-            )
+            leScanner.startScan(null, settings, cb)
         } catch (_: SecurityException) {
             promise.reject("no-permission", "Nearby devices permission not granted")
             return
         }
         scanner = leScanner
         callback = cb
+        scanSettings = settings
         adapterRef = adapter
         if (discovery) startClassicDiscovery(adapter)
         promise.resolve(null)
+    }
+
+    private fun noteBle() {
+        bleResults++
+        lastBleAt = System.currentTimeMillis()
     }
 
     @ReactMethod
@@ -242,18 +266,23 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
                         BluetoothDevice.ACTION_FOUND -> {
                             val d = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                             val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE)
+                            classicResults++
                             emitSeenAddress(
                                 d.address,
                                 runCatching { d.name ?: "" }.getOrDefault(""),
                                 if (rssi == Short.MIN_VALUE) BONDED_RSSI else rssi.toInt(),
                             )
                         }
-                        // classic discovery runs ~12s at a time; keep it going
-                        // while discovery mode is on and the BLE scan survived.
-                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED ->
-                            if (classicActive && callback != null) {
-                                runCatching { if (!adapter.isDiscovering) adapter.startDiscovery() }
-                            }
+                        // Classic discovery runs ~12s at a time, and on many
+                        // stacks it silently KILLS the BLE scan while it runs.
+                        // So when a burst ends: re-arm the BLE scan first (its
+                        // callbacks just stop arriving otherwise, with no
+                        // onScanFailed), then take the next classic burst after
+                        // a gap in which the BLE half keeps the picker fed.
+                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (classicActive && callback != null) {
+                            rearmBle()
+                            mainHandler.postDelayed({ tryStartClassic(adapter) }, CLASSIC_GAP_MS)
+                        }
                     }
                 }
             }
@@ -271,8 +300,42 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         runCatching { if (!adapter.isDiscovering) adapter.startDiscovery() }
     }
 
+    /** start another classic burst if discovery mode is still on. */
+    private fun tryStartClassic(adapter: BluetoothAdapter) {
+        if (!classicActive || callback == null) return
+        runCatching { if (!adapter.isDiscovering) adapter.startDiscovery() }
+    }
+
+    /**
+     * Re-arm the BLE scan without disturbing the JS session: classic
+     * discovery commonly halts it silently (no onScanFailed), and the
+     * picker's BLE half goes dead without this. stop-then-start with the
+     * same callback avoids ERROR_ALREADY_STARTED.
+     */
+    private fun rearmBle() {
+        val sc = scanner ?: return
+        val cb = callback ?: return
+        val st = scanSettings ?: return
+        runCatching { sc.stopScan(cb) }
+        runCatching { sc.startScan(null, st, cb) }
+    }
+
+    /** Live radio state for the picker's status line. */
+    @ReactMethod
+    fun getStats(promise: Promise) {
+        val m = Arguments.createMap()
+        m.putBoolean("bleScan", callback != null)
+        m.putBoolean("classic", adapterRef?.isDiscovering == true)
+        m.putDouble("bleResults", bleResults.toDouble())
+        m.putDouble("classicResults", classicResults.toDouble())
+        m.putDouble("bleSilenceMs", if (lastBleAt == 0L) -1.0 else (System.currentTimeMillis() - lastBleAt).toDouble())
+        m.putInt("scanFailCode", scanFailCode)
+        promise.resolve(m)
+    }
+
     private fun stopClassicDiscovery() {
         classicActive = false
+        mainHandler.removeCallbacksAndMessages(null)
         classicRx?.let { runCatching { reactCtx.unregisterReceiver(it) } }
         classicRx = null
         runCatching { adapterRef?.takeIf { it.isDiscovering }?.cancelDiscovery() }
@@ -341,6 +404,9 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
 
         /** rssi for paired-but-not-currently-heard devices (picker draws it cold) */
         const val BONDED_RSSI = -100
+
+        /** BLE keeps the picker fed this long between classic bursts */
+        const val CLASSIC_GAP_MS = 15_000L
 
         /** ASCII runs long enough to be a name ("FS-4FC6F", "Ring…") */
         val ASCII_TOKEN = Regex("[A-Za-z0-9][A-Za-z0-9_-]{3,}")

@@ -21,7 +21,7 @@ import {
 } from '@maplibre/maplibre-react-native';
 
 import {useScanEngine} from '../engine';
-import {FoxSeenDevice, clearFoxError, foxAvailable, getFoxSnapshot, stopDiscovery, useFox} from '../fox';
+import {FoxRadioStats, FoxSeenDevice, clearFoxError, foxAvailable, getFoxRadioStats, getFoxSnapshot, stopDiscovery, useFox} from '../fox';
 import {
   SIGNAL_CEIL,
   SIGNAL_FLOOR,
@@ -69,6 +69,31 @@ export function FoxScreen(): React.JSX.Element {
   useEffect(() => {
     if (!fox.running && !fox.discovering && !manual && !fox.error) fox.discover().catch(() => {});
   }, [fox, manual]);
+
+  // Poll what the two discovery radios are really doing while the picker is
+  // open; shown as a small status line so "the list is wrong" on any phone
+  // becomes an observation instead of a guess.
+  const [radio, setRadio] = useState<FoxRadioStats | null>(null);
+  useEffect(() => {
+    if (!fox.discovering) {
+      setRadio(null);
+      return;
+    }
+    let alive = true;
+    const tick = () => {
+      getFoxRadioStats()
+        .then(s => {
+          if (alive) setRadio(s);
+        })
+        .catch(() => {});
+    };
+    tick();
+    const iv = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(iv);
+    };
+  }, [fox.discovering]);
 
   // Leaving the screen: a hunt keeps running (module singleton), but an idle
   // discovery scan is only useful while the picker is on screen.
@@ -139,6 +164,22 @@ export function FoxScreen(): React.JSX.Element {
                 <Text style={styles.link}>{manual ? 'pick from list' : 'name or MAC instead'}</Text>
               </Pressable>
             </View>
+
+            {!manual && radio != null && (
+              <Text style={styles.muted}>
+                radio:
+                {radio.bleScan
+                  ? radio.bleSilenceMs < 0
+                    ? ' ble scan up, no ads heard yet'
+                    : ` ble ${radio.bleResults} ads, last ${Math.max(0, Math.round(radio.bleSilenceMs / 1000))}s ago`
+                  : ' ble scan OFF'}
+                {' · '}classic{' '}
+                {radio.classic
+                  ? `discovering${radio.classicResults ? ` (${radio.classicResults} found)` : ''}`
+                  : `idle${radio.classicResults ? ` (${radio.classicResults} found)` : ''}`}
+                {radio.scanFailCode ? ` · scan failed ${radio.scanFailCode}` : ''}
+              </Text>
+            )}
 
             {manual ? (
               <View style={styles.targetRow}>
