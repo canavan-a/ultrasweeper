@@ -25,6 +25,9 @@ interface FoxNative {
 
 /** What the discovery radios are actually doing right now. */
 export interface FoxRadioStats {
+  appVersion: string;
+  model: string;
+  osRelease: string;
   bleScan: boolean;
   classic: boolean;
   bleResults: number;
@@ -41,6 +44,30 @@ export async function getFoxRadioStats(): Promise<FoxRadioStats | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Send one radio report to our own server (apkserve on the relay logs and
+ * keeps it), so a bad picker on someone's phone can be read remotely instead
+ * of described by them. Fire-and-forget; a GET keeps it CORS-simple.
+ */
+export function reportFoxDiag(stats: FoxRadioStats, seen: FoxSeenDevice[]): void {
+  const q = new URLSearchParams({
+    app: stats.appVersion,
+    model: stats.model,
+    os: stats.osRelease,
+    ble: stats.bleScan ? '1' : '0',
+    ads: String(stats.bleResults),
+    silence: String(stats.bleSilenceMs),
+    classic: stats.classic ? '1' : '0',
+    cfound: String(stats.classicResults),
+    fail: String(stats.scanFailCode),
+    list: String(seen.length),
+    names: seen.slice(0, 6).map(d => d.name || d.address).join('|').slice(0, 120),
+  });
+  fetch('https://apk.lunargen.net/fox-diag?' + q.toString(), {method: 'GET'})
+    .then(r => r.text())
+    .catch(() => {});
 }
 
 const Native = NativeModules.FoxRssi as FoxNative | undefined;

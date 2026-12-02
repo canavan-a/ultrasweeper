@@ -324,6 +324,11 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
     @ReactMethod
     fun getStats(promise: Promise) {
         val m = Arguments.createMap()
+        // which build + which phone: "the list is wrong" reports become
+        // attributable, and the app can report to apk.lunargen.net/fox-diag
+        m.putString("appVersion", appVersion())
+        m.putString("model", "${Build.MANUFACTURER} ${Build.MODEL}")
+        m.putString("osRelease", Build.VERSION.RELEASE)
         m.putBoolean("bleScan", callback != null)
         m.putBoolean("classic", adapterRef?.isDiscovering == true)
         m.putDouble("bleResults", bleResults.toDouble())
@@ -331,6 +336,13 @@ class FoxRssiModule(private val reactCtx: ReactApplicationContext) :
         m.putDouble("bleSilenceMs", if (lastBleAt == 0L) -1.0 else (System.currentTimeMillis() - lastBleAt).toDouble())
         m.putInt("scanFailCode", scanFailCode)
         promise.resolve(m)
+    }
+
+    private fun appVersion(): String = try {
+        val pi = reactCtx.packageManager.getPackageInfo(reactCtx.packageName, 0)
+        "${pi.versionName} (${pi.longVersionCode})"
+    } catch (_: Exception) {
+        "?"
     }
 
     private fun stopClassicDiscovery() {

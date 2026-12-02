@@ -21,7 +21,7 @@ import {
 } from '@maplibre/maplibre-react-native';
 
 import {useScanEngine} from '../engine';
-import {FoxRadioStats, FoxSeenDevice, clearFoxError, foxAvailable, getFoxRadioStats, getFoxSnapshot, stopDiscovery, useFox} from '../fox';
+import {FoxRadioStats, FoxSeenDevice, clearFoxError, foxAvailable, getFoxRadioStats, getFoxSnapshot, reportFoxDiag, stopDiscovery, useFox} from '../fox';
 import {
   SIGNAL_CEIL,
   SIGNAL_FLOOR,
@@ -83,7 +83,11 @@ export function FoxScreen(): React.JSX.Element {
     const tick = () => {
       getFoxRadioStats()
         .then(s => {
-          if (alive) setRadio(s);
+          if (!alive || !s) return;
+          setRadio(s);
+          // remote diagnosis: the same numbers land in the apkserve log,
+          // so a wrong list can be read from the server, not described.
+          if (s.appVersion !== '?') reportFoxDiag(s, getFoxSnapshot().seen);
         })
         .catch(() => {});
     };
@@ -167,7 +171,8 @@ export function FoxScreen(): React.JSX.Element {
 
             {!manual && radio != null && (
               <Text style={styles.muted}>
-                radio:
+                {radio.appVersion} · {radio.model} android {radio.osRelease}
+                {'\nradio:'}
                 {radio.bleScan
                   ? radio.bleSilenceMs < 0
                     ? ' ble scan up, no ads heard yet'
